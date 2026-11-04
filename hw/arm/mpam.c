@@ -2158,6 +2158,7 @@ static void mpam_msc_mem_realize(DeviceState *dev, Error **errp)
         mpamf->mbw_idr = FIELD_DP32(mpamf->mbw_idr, MPAMF_MBW_IDR,
                                     BWPBM_WD, MPAM_MBW_PART);
     }
+
     mpam_msc_state_init(s);
 }
 
@@ -2213,6 +2214,7 @@ static void mpam_msc_cache_realize(DeviceState *dev, Error **errp)
         mpamf->ccap_idr = FIELD_DP32(mpamf->ccap_idr, MPAMF_CCAP_IDR,
                                      CMAX_WD, 4);
     }
+
     mpam_msc_state_init(s);
 }
 

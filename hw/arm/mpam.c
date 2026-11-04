@@ -181,6 +181,14 @@ REG64(MPAMF_ESR, 0x00f8)
     R_MPAMF_ESR_ERRCODE_MASK | R_MPAMF_ESR_OVRWR_MASK | \
     R_MPAMF_ESR_RIS_MASK)
 
+/* IHI 0099 Table 7-1: MPAMF_ESR.ERRCODE encodings this model can raise */
+#define MPAM_ERRCODE_PARTID_SEL_RANGE    1
+#define MPAM_ERRCODE_MSMONCFG_ID_RANGE   3
+#define MPAM_ERRCODE_MONITOR_RANGE       5
+#define MPAM_ERRCODE_INTPARTID_RANGE     6
+#define MPAM_ERRCODE_UNDEF_RIS_PART_SEL  8
+#define MPAM_ERRCODE_UNDEF_RIS_MON_SEL  10
+
 REG32(MPAMCFG_PART_SEL, 0x0100)
     FIELD(MPAMCFG_PART_SEL, PARTID_SEL, 0, 16)
     FIELD(MPAMCFG_PART_SEL, INTERNAL, 16, 1)
@@ -434,6 +442,32 @@ static void mpam_msc_update_err_irq(MPAMMSCState *s)
 }
 
 /*
+ * Record an error in MPAMF_ESR and raise the error interrupt if enabled.
+ * PARTID_MON also carries a selector value (e.g. MON_SEL) for the errors
+ * where Table 7-1 lists "MON_SEL and RIS" as the fields in effect.
+ */
+static void mpam_msc_inject_error(MPAMMSCState *s, uint32_t errcode,
+                                  uint16_t partid_mon, uint8_t pmg,
+                                  uint8_t ris)
+{
+    uint64_t esr = 0;
+
+    if (FIELD_EX64(s->esr, MPAMF_ESR, ERRCODE)) {
+        esr = FIELD_DP64(esr, MPAMF_ESR, OVRWR, 1);
+    }
+    esr = FIELD_DP64(esr, MPAMF_ESR, PARTID_MON, partid_mon);
+    esr = FIELD_DP64(esr, MPAMF_ESR, PMG, pmg);
+    esr = FIELD_DP64(esr, MPAMF_ESR, ERRCODE, errcode);
+    esr = FIELD_DP64(esr, MPAMF_ESR, RIS, ris);
+    s->esr = esr;
+
+    qemu_log_mask(LOG_GUEST_ERROR,
+                  "MPAM: error 0x%x partid/mon %u pmg %u ris %u\n",
+                  errcode, partid_mon, pmg, ris);
+    mpam_msc_update_err_irq(s);
+}
+
+/*
  * IHI 0099 8.3: the overflow interrupt is signalled while any monitor has
  * latched OFLOW_STATUS with OFLOW_INTR set; clearing OFLOW_STATUS of all
  * overflowed monitors (W1C) deasserts it.
@@ -534,16 +568,23 @@ static uint64_t mpam_mbwu_value(MPAMMSCState *s, Mpamf *mf, MpamMbwuMon *m)
 
         /* rate_mbs is MB/s and delta is ns: ns * MB/s / 1000 = bytes. */
         v += muldiv64(delta, rate_mbs, 1000);
-        /* 48-bit counter wraps (MSMON_MBWU_L is 48 bits of value). */
-        if (v > (1ULL << 48)) {
-            if (!m->oflow) {
-                m->oflow = true;
-                if (FIELD_EX32(m->ctl, MSMON_CFG_MBWU_CTL, OFLOW_FRZ)) {
-                    m->frozen = true;
-                }
-                mpam_msc_update_oflow_irq(s);
+        /*
+         * MSMON_MBWU.VALUE is bits [30:0] and MSMON_MBWU_L.VALUE (LWD
+         * == 0) is bits [43:0].  Each latches its own OFLOW_STATUS bit
+         * on the first overflow; the views wrap naturally.
+         */
+        if (v >= BIT_ULL(31) && !m->oflow) {
+            m->oflow = true;
+            if (FIELD_EX32(m->ctl, MSMON_CFG_MBWU_CTL, OFLOW_FRZ)) {
+                m->frozen = true;
             }
-            v &= (1ULL << 48) - 1;
+            mpam_msc_update_oflow_irq(s);
+        }
+        if (v >= BIT_ULL(44) && !m->oflow_l) {
+            m->oflow_l = true;
+            if (FIELD_EX32(m->ctl, MSMON_CFG_MBWU_CTL, OFLOW_FRZ)) {
+                m->frozen = true;
+            }
         }
     }
     m->base = v;
@@ -999,16 +1040,25 @@ static void mpam_msc_write_reg(void *opaque, hwaddr offset, uint64_t value,
                           "MPAM: Unexpected write to CFG_PART_SEL Mask=%x Value=%lx\n",
                           MPAMCFG_PART_SEL_WRITE_MASK, value);
         }
-        /* Field matches for all RIS */
+        /*
+         * Field matches for all RIS. The range check subsumes the !HAS_RIS
+         * case: such an MSC implements only RIS 0, so any nonzero RIS is
+         * undefined (IHI 0099 Table 7-1: Undefined_RIS_PART_SEL).
+         */
         if (!FIELD_EX64(mpamf->idr, MPAMF_IDR, HAS_RIS) && ris != 0) {
             qemu_log_mask(LOG_UNIMP,
                           "MPAM: Unexpected write of non 0 RIS on MSC with !HAS_RIS\n");
             return;
         }
+
         if (ris >= s->num_ris) {
             qemu_log_mask(LOG_GUEST_ERROR,
                           "MPAM: RIS %d out of range (num-ris %d)\n",
                           ris, s->num_ris);
+            mpam_msc_inject_error(s, MPAM_ERRCODE_UNDEF_RIS_PART_SEL,
+                                  FIELD_EX32(value, MPAMCFG_PART_SEL,
+                                             PARTID_SEL),
+                                  0, ris);
             return;
         }
         /*
@@ -1035,6 +1085,23 @@ static void mpam_msc_write_reg(void *opaque, hwaddr offset, uint64_t value,
         if (!FIELD_EX32(mpamf->idr, MPAMF_IDR, HAS_PARTID_NRW)) {
             qemu_log_mask(LOG_UNIMP,
                           "MPAM: Unexpected write to INTPARTID when !HAS_PARTID_NRW\n");
+            return;
+        }
+        /*
+         * Table 7-1: writing INTERNAL as zero, or an out-of-range
+         * intPARTID, raises intPARTID_Range and is not written.
+         */
+        if (!FIELD_EX32(value, MPAMCFG_INTPARTID, INTERNAL) ||
+            FIELD_EX32(value, MPAMCFG_INTPARTID, INTPARTID) >=
+                s->num_int_partid) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "MPAM: INTPARTID write invalid (value %x, max %d)\n",
+                          FIELD_EX32(value, MPAMCFG_INTPARTID, INTPARTID),
+                          s->num_int_partid - 1);
+            mpam_msc_inject_error(s, MPAM_ERRCODE_INTPARTID_RANGE,
+                                  FIELD_EX32(value, MPAMCFG_INTPARTID,
+                                             INTPARTID),
+                                  0, s->ris);
             return;
         }
 
@@ -1240,21 +1307,69 @@ static void mpam_msc_write_reg(void *opaque, hwaddr offset, uint64_t value,
         return;
     }
     case A_MSMON_CFG_MON_SEL:
+    {
+        uint32_t mon = FIELD_EX32(value, MSMON_CFG_MON_SEL, MON_SEL);
+        uint32_t ris = FIELD_EX32(value, MSMON_CFG_MON_SEL, RIS);
+        uint32_t num_mon = MAX(s->num_csu_mon, s->num_mbwu_mon);
+
+        if (!FIELD_EX32(mpamf->idr, MPAMF_IDR, HAS_MSMON)) {
+            qemu_log_mask(LOG_UNIMP,
+                          "MPAM: Unexpected write to MON_SEL with no MSMON\n");
+            return;
+        }
+
+        /*
+         * Check-and-reject (IHI 0099 7.2.9): RIS selects a nonexistent
+         * resource instance or MON_SEL exceeds every monitor type this
+         * MSC implements.
+         */
+        if (ris >= s->num_ris) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "MPAM: MON_SEL RIS %d out of range (num-ris %d)\n",
+                          ris, s->num_ris);
+            mpam_msc_inject_error(s, MPAM_ERRCODE_UNDEF_RIS_MON_SEL,
+                                  mon, 0, ris);
+            return;
+        }
+        if (mon >= num_mon) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "MPAM: MON_SEL %d out of range (max %d)\n",
+                          mon, num_mon - 1);
+            mpam_msc_inject_error(s, MPAM_ERRCODE_MONITOR_RANGE,
+                                  mon, 0, ris);
+            return;
+        }
         s->mon_sel = value & (R_MSMON_CFG_MON_SEL_MON_SEL_MASK |
                               R_MSMON_CFG_MON_SEL_RIS_MASK);
         return;
+    }
     case A_MSMON_CFG_MBWU_FLT:
-        {
-            uint32_t mask = R_MSMON_CFG_MBWU_FLT_PARTID_MASK |
-                            R_MSMON_CFG_MBWU_FLT_PMG_MASK;
+    {
+        uint32_t partid = FIELD_EX32(value, MSMON_CFG_MBWU_FLT, PARTID);
 
-            if (FIELD_EX32(mpamf->mbwumon_idr, MPAMF_MBWUMON_IDR,
-                           HAS_RWBW)) {
-                mask |= R_MSMON_CFG_MBWU_FLT_RWBW_MASK;
-            }
-            mpam_mbwu_mon(s, mpam_mon_ris(s))->flt = value & mask;
+        if (!mpam_has_mbwu_mon(mpamf)) {
+            qemu_log_mask(LOG_UNIMP,
+                          "MPAM: Unexpected write to MBWU_FLT with no MBWU monitor\n");
+            return;
         }
+        if (partid >= s->num_partid ||
+            FIELD_EX32(value, MSMON_CFG_MBWU_FLT, PMG)) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "MPAM: MBWU_FLT PARTID %d or PMG out of range\n",
+                          partid);
+            mpam_msc_inject_error(s, MPAM_ERRCODE_MSMONCFG_ID_RANGE,
+                                  partid,
+                                  FIELD_EX32(value, MSMON_CFG_MBWU_FLT, PMG),
+                                  FIELD_EX32(s->mon_sel, MSMON_CFG_MON_SEL,
+                                             RIS));
+            return;
+        }
+        /* PMG_MAX == 0 and HAS_RWBW == 0: only PARTID and PMG are writable. */
+        mpam_mbwu_mon(s, mpam_mon_ris(s))->flt =
+            value & (R_MSMON_CFG_MBWU_FLT_PARTID_MASK |
+                     R_MSMON_CFG_MBWU_FLT_PMG_MASK);
         return;
+    }
     case A_MSMON_CFG_MBWU_CTL:
     {
         MpamMbwuMon *m;
@@ -1273,11 +1388,12 @@ static void mpam_msc_write_reg(void *opaque, hwaddr offset, uint64_t value,
                           R_MSMON_CFG_MBWU_CTL_SUBTYPE_MASK |
                           R_MSMON_CFG_MBWU_CTL_OFLOW_FRZ_MASK |
                           R_MSMON_CFG_MBWU_CTL_OFLOW_INTR_MASK |
-                          R_MSMON_CFG_MBWU_CTL_CAPT_RESET_MASK |
-                          R_MSMON_CFG_MBWU_CTL_CAPT_EVNT_MASK |
                           R_MSMON_CFG_MBWU_CTL_EN_MASK);
         if (value & R_MSMON_CFG_MBWU_CTL_OFLOW_STATUS_MASK) {
             m->oflow = false;               /* write-one-to-clear */
+        }
+        if (value & R_MSMON_CFG_MBWU_CTL_OFLOW_STATUS_L_MASK) {
+            m->oflow_l = false;             /* write-one-to-clear */
         }
         mpam_msc_update_oflow_irq(s);
         return;
@@ -1299,11 +1415,32 @@ static void mpam_msc_write_reg(void *opaque, hwaddr offset, uint64_t value,
         return;
     }
     case A_MSMON_CFG_CSU_FLT:
+    {
+        uint32_t partid = FIELD_EX32(value, MSMON_CFG_CSU_FLT, PARTID);
+
+        if (!mpam_has_csu_mon(mpamf)) {
+            qemu_log_mask(LOG_UNIMP,
+                          "MPAM: Unexpected write to CSU_FLT with no CSU monitor\n");
+            return;
+        }
+        if (partid >= s->num_partid ||
+            FIELD_EX32(value, MSMON_CFG_CSU_FLT, PMG)) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "MPAM: CSU_FLT PARTID %d or PMG out of range\n",
+                          partid);
+            mpam_msc_inject_error(s, MPAM_ERRCODE_MSMONCFG_ID_RANGE,
+                                  partid,
+                                  FIELD_EX32(value, MSMON_CFG_CSU_FLT, PMG),
+                                  FIELD_EX32(s->mon_sel, MSMON_CFG_MON_SEL,
+                                             RIS));
+            return;
+        }
+        /* PMG_MAX == 0 and HAS_XCL == 0: only PARTID and PMG are writable. */
         mpam_csu_mon(s, mpam_mon_ris(s))->flt =
             value & (R_MSMON_CFG_CSU_FLT_PARTID_MASK |
-                     R_MSMON_CFG_CSU_FLT_PMG_MASK |
-                     R_MSMON_CFG_CSU_FLT_XCL_MASK);
+                     R_MSMON_CFG_CSU_FLT_PMG_MASK);
         return;
+    }
     case A_MSMON_CFG_CSU_CTL:
         if (!mpam_has_csu_mon(mpamf)) {
             qemu_log_mask(LOG_UNIMP,

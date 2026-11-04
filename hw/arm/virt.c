@@ -2222,7 +2222,8 @@ int virt_cpus_per_cache(MachineState *ms, enum CacheLevelAndType cache_level)
 
 static void create_mpam_msc_cache(VirtMachineState *vms,
                                   enum CacheLevelAndType level,
-                                  hwaddr *base, int *next_spi)
+                                  hwaddr *base, int *next_spi,
+                                  DeviceState *bw_source)
 {
     MachineState *ms = MACHINE(vms);
     const CPUArchIdList *cpu_list = ms->possible_cpus;
@@ -2263,12 +2264,25 @@ static void create_mpam_msc_cache(VirtMachineState *vms,
     /* Occupancy model: usage = capacity scaled by the CPBM fraction */
     object_property_set_uint(OBJECT(dev), "csu-capacity-bytes",
                              csu_capacity, &error_fatal);
+    /*
+     * The L3 bandwidth monitors read the bandwidth that leaves the
+     * cache for memory, which the memory-side MSC caps.  A cache MSC
+     * has no bandwidth control of its own, so point it at the memory
+     * MSC when the topology has exactly one.
+     */
+    if (bw_source) {
+        object_property_set_link(OBJECT(dev), "bw-source",
+                                 OBJECT(bw_source), &error_fatal);
+    }
     mpam_msc_realize_and_wire(vms, dev, err_spi, oflow_spi, base);
 }
 
-/* Create one mpam-msc-mem for the given NUMA node and wire it up. */
-static void create_mpam_msc_mem(VirtMachineState *vms, int node,
-                                hwaddr *base, int *next_spi)
+/*
+ * Create one mpam-msc-mem for the given NUMA node and wire it up.
+ * Returns the realized device.
+ */
+static DeviceState *create_mpam_msc_mem(VirtMachineState *vms, int node,
+                                        hwaddr *base, int *next_spi)
 {
     DeviceState *dev = qdev_new(TYPE_MPAM_MSC_MEM);
     int err_spi, oflow_spi;
@@ -2281,6 +2295,7 @@ static void create_mpam_msc_mem(VirtMachineState *vms, int node,
                              MPAM_VIRT_NUM_INTPARTID, &error_fatal);
     mpam_msc_assign_irqs(dev, &err_spi, &oflow_spi, next_spi);
     mpam_msc_realize_and_wire(vms, dev, err_spi, oflow_spi, base);
+    return dev;
 }
 
 static void create_mpam_msc(VirtMachineState *vms)
@@ -2292,6 +2307,8 @@ static void create_mpam_msc(VirtMachineState *vms)
     int next_spi = vms->irqmap[VIRT_PLATFORM_BUS] + PLATFORM_BUS_NUM_IRQS;
     hwaddr base = vms->memmap[VIRT_MPAM_MSC].base;
     MachineState *ms = MACHINE(vms);
+    DeviceState *bw_source = NULL;
+    int mem_msc_count = 0;
 
     /*
      * With no -numa, all RAM is one implicit node 0: a single memory
@@ -2300,9 +2317,11 @@ static void create_mpam_msc(VirtMachineState *vms)
      */
     int num_nodes = ms->numa_state->num_nodes ?: 1;
 
-    for (int i = 0, count = 0; i < num_nodes; i++) {
+    for (int i = 0; i < num_nodes; i++) {
+        DeviceState *msc;
+
         /* At most 16 mem MSCs (4-bit selector space, SPI budget) */
-        if (count >= MPAM_MSC_MAX_NUM_RIS) {
+        if (mem_msc_count >= MPAM_MSC_MAX_NUM_RIS) {
             break;
         }
         /* Without -numa the implicit node owns all RAM. */
@@ -2311,12 +2330,22 @@ static void create_mpam_msc(VirtMachineState *vms)
             continue;
         }
 
-        create_mpam_msc_mem(vms, i, &base, &next_spi);
-        count++;
+        msc = create_mpam_msc_mem(vms, i, &base, &next_spi);
+        if (mem_msc_count == 0) {
+            bw_source = msc;
+        }
+        mem_msc_count++;
     }
 
-    create_mpam_msc_cache(vms, CACHE_LEVEL_AND_TYPE_L3, &base, &next_spi);
-    create_mpam_msc_cache(vms, CACHE_LEVEL_AND_TYPE_L2, &base, &next_spi);
+    /*
+     * Only couple the cache monitors to a memory-side bandwidth control
+     * when there is a single memory MSC, so that the PARTID-to-RIS
+     * mapping is unambiguous.
+     */
+    create_mpam_msc_cache(vms, CACHE_LEVEL_AND_TYPE_L3, &base, &next_spi,
+                          mem_msc_count == 1 ? bw_source : NULL);
+    create_mpam_msc_cache(vms, CACHE_LEVEL_AND_TYPE_L2, &base, &next_spi,
+                          mem_msc_count == 1 ? bw_source : NULL);
 }
 
 static void create_pcie(VirtMachineState *vms)

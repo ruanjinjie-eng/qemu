@@ -2199,6 +2199,73 @@ static void mpam_msc_mmio_map(VirtMachineState *vms, DeviceState *dev,
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
 }
 
+/*
+ * CPUs that share one cache instance at this level: the cache
+ * topology level decides the grouping, so the first CPU of cache
+ * instance i is i * the return value.  The MPAM table builder uses
+ * the same grouping to point each RIS locator at the matching PPTT
+ * cache node.
+ */
+int virt_cpus_per_cache(MachineState *ms, int cache_level)
+{
+    const CPUArchIdList *cpu_list = ms->possible_cpus;
+    CpuTopologyLevel topo = (cache_level == 3) ?
+        machine_get_cache_topo_level(ms, CACHE_LEVEL_AND_TYPE_L3) :
+        machine_get_cache_topo_level(ms, CACHE_LEVEL_AND_TYPE_L2);
+    int step;
+
+    if (topo == CPU_TOPOLOGY_LEVEL_SOCKET && ms->smp.sockets > 0) {
+        step = cpu_list->len / ms->smp.sockets;
+    } else if (topo == CPU_TOPOLOGY_LEVEL_CLUSTER && ms->smp.clusters > 0) {
+        /*
+         * ms->smp.clusters is per socket; possible_cpus is ordered
+         * socket-major, so dividing by the total cluster count keeps
+         * each group inside one cluster.
+         */
+        step = cpu_list->len / (ms->smp.sockets * ms->smp.clusters);
+    } else {
+        step = ms->smp.threads;
+    }
+    return step < 1 ? 1 : step;
+}
+
+static void create_mpam_msc_cache(VirtMachineState *vms, int level,
+                                  hwaddr *base, int *next_spi)
+{
+    MachineState *ms = MACHINE(vms);
+    const CPUArchIdList *cpu_list = ms->possible_cpus;
+    DeviceState *dev;
+    int err_spi, oflow_spi;
+    int step = virt_cpus_per_cache(ms, level);
+    int groups = (cpu_list->len + step - 1) / step;
+
+    /*
+     * One MSC per level, one RIS instance per cache: a single MSC
+     * covering several instances of a resource is the shape of
+     * topology RIS exists for, and the driver enumerates one resctrl
+     * domain per RIS instance from the MPAM table.
+     */
+    dev = qdev_new(TYPE_MPAM_MSC_CACHE);
+    object_property_set_uint(OBJECT(dev), "num-ris", groups, &error_fatal);
+    object_property_set_uint(OBJECT(dev), "num-partid",
+                             MPAM_VIRT_NUM_PARTID, &error_fatal);
+    object_property_set_uint(OBJECT(dev), "num-int-partid",
+                             MPAM_VIRT_NUM_INTPARTID, &error_fatal);
+    object_property_set_uint(OBJECT(dev), "cache-level", level,
+                             &error_fatal);
+    object_property_set_uint(OBJECT(dev), "cache-type", UNIFIED_CACHE,
+                             &error_fatal);
+    object_property_set_uint(OBJECT(dev), "cpu", 0, &error_fatal);
+    mpam_msc_assign_irqs(dev, &err_spi, &oflow_spi, next_spi);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    mpam_msc_mmio_map(vms, dev, *base);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qdev_get_gpio_in(vms->gic, err_spi));
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1,
+                       qdev_get_gpio_in(vms->gic, oflow_spi));
+    *base += MPAM_SIZE;
+}
+
 static void create_mpam_msc(VirtMachineState *vms, Error **errp)
 {
     MachineState *ms = MACHINE(vms);
@@ -2264,6 +2331,9 @@ static void create_mpam_msc(VirtMachineState *vms, Error **errp)
             count++;
         }
     }
+
+    create_mpam_msc_cache(vms, 3, &base, &next_spi);
+    create_mpam_msc_cache(vms, 2, &base, &next_spi);
 }
 
 static void create_pcie(VirtMachineState *vms)

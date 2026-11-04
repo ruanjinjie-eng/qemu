@@ -2239,6 +2239,18 @@ static void create_mpam_msc_cache(VirtMachineState *vms, int level,
     int step = virt_cpus_per_cache(ms, level);
     int groups = (cpu_list->len + step - 1) / step;
 
+    CPUCoreCaches caches[CPU_MAX_CACHES];
+    unsigned int num_caches;
+    uint32_t csu_capacity = 0;
+
+    num_caches = virt_get_caches(vms, caches);
+    for (unsigned int c = 0; c < num_caches; c++) {
+        if (caches[c].level == level && caches[c].type == UNIFIED_CACHE) {
+            csu_capacity = caches[c].size;
+            break;
+        }
+    }
+
     /*
      * One MSC per level, one RIS instance per cache: a single MSC
      * covering several instances of a resource is the shape of
@@ -2257,6 +2269,9 @@ static void create_mpam_msc_cache(VirtMachineState *vms, int level,
                              &error_fatal);
     object_property_set_uint(OBJECT(dev), "cpu", 0, &error_fatal);
     mpam_msc_assign_irqs(dev, &err_spi, &oflow_spi, next_spi);
+    /* Occupancy model: usage = capacity scaled by the CPBM fraction */
+    object_property_set_uint(OBJECT(dev), "csu-capacity-bytes",
+                             csu_capacity, &error_fatal);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     mpam_msc_mmio_map(vms, dev, *base);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,

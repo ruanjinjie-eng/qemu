@@ -2224,7 +2224,8 @@ int virt_cpus_per_cache(MachineState *ms, int cache_level)
 }
 
 static void create_mpam_msc_cache(VirtMachineState *vms, int level,
-                                  hwaddr *base, int *next_spi)
+                                  hwaddr *base, int *next_spi,
+                                  DeviceState *bw_source)
 {
     MachineState *ms = MACHINE(vms);
     const CPUArchIdList *cpu_list = ms->possible_cpus;
@@ -2232,7 +2233,6 @@ static void create_mpam_msc_cache(VirtMachineState *vms, int level,
     int err_spi, oflow_spi;
     int step = virt_cpus_per_cache(ms, level);
     int groups = (cpu_list->len + step - 1) / step;
-
     CPUCoreCaches caches[CPU_MAX_CACHES];
     unsigned int num_caches;
     uint32_t csu_capacity = 0;
@@ -2265,12 +2265,25 @@ static void create_mpam_msc_cache(VirtMachineState *vms, int level,
     /* Occupancy model: usage = capacity scaled by the CPBM fraction */
     object_property_set_uint(OBJECT(dev), "csu-capacity-bytes",
                              csu_capacity, &error_fatal);
+    /*
+     * The L3 bandwidth monitors read the bandwidth that leaves the
+     * cache for memory, which the memory-side MSC caps.  A cache MSC
+     * has no bandwidth control of its own, so point it at the memory
+     * MSC when the topology has exactly one.
+     */
+    if (bw_source) {
+        object_property_set_link(OBJECT(dev), "bw-source",
+                                 OBJECT(bw_source), &error_fatal);
+    }
     mpam_msc_realize_and_wire(vms, dev, err_spi, oflow_spi, base);
 }
 
-/* Create one mpam-msc-mem for the given NUMA node and wire it up. */
-static void create_mpam_msc_mem(VirtMachineState *vms, int node,
-                                hwaddr *base, int *next_spi)
+/*
+ * Create one mpam-msc-mem for the given NUMA node and wire it up.
+ * Returns the realized device.
+ */
+static DeviceState *create_mpam_msc_mem(VirtMachineState *vms, int node,
+                                        hwaddr *base, int *next_spi)
 {
     DeviceState *dev = qdev_new(TYPE_MPAM_MSC_MEM);
     int err_spi, oflow_spi;
@@ -2283,11 +2296,14 @@ static void create_mpam_msc_mem(VirtMachineState *vms, int node,
                              MPAM_VIRT_NUM_INTPARTID, &error_fatal);
     mpam_msc_assign_irqs(dev, &err_spi, &oflow_spi, next_spi);
     mpam_msc_realize_and_wire(vms, dev, err_spi, oflow_spi, base);
+    return dev;
 }
 
 static void create_mpam_msc(VirtMachineState *vms)
 {
     MachineState *ms = MACHINE(vms);
+    DeviceState *bw_source = NULL;
+    int mem_msc_count = 0;
     hwaddr base = vms->memmap[VIRT_MPAM_MSC].base;
     /*
      * MSC wired interrupts start above the platform bus SPI range:
@@ -2302,24 +2318,37 @@ static void create_mpam_msc(VirtMachineState *vms)
          * domain 0 and no SRAT is fabricated, so the machine remains
          * non-NUMA-aware.
          */
-        create_mpam_msc_mem(vms, 0, &base, &next_spi);
+        bw_source = create_mpam_msc_mem(vms, 0, &base, &next_spi);
+        mem_msc_count = 1;
     } else {
-        for (int i = 0, count = 0; i < ms->numa_state->num_nodes; i++) {
+        for (int i = 0; i < ms->numa_state->num_nodes; i++) {
+            DeviceState *msc;
+
             /* At most 16 mem MSCs (4-bit selector space, SPI budget) */
-            if (count >= MPAM_MSC_MAX_NUM_RIS) {
+            if (mem_msc_count >= MPAM_MSC_MAX_NUM_RIS) {
                 break;
             }
             if (ms->numa_state->nodes[i].node_mem <= 0) {
                 continue;
             }
 
-            create_mpam_msc_mem(vms, i, &base, &next_spi);
-            count++;
+            msc = create_mpam_msc_mem(vms, i, &base, &next_spi);
+            if (mem_msc_count == 0) {
+                bw_source = msc;
+            }
+            mem_msc_count++;
         }
     }
 
-    create_mpam_msc_cache(vms, 3, &base, &next_spi);
-    create_mpam_msc_cache(vms, 2, &base, &next_spi);
+    /*
+     * Only couple the cache monitors to a memory-side bandwidth control
+     * when there is a single memory MSC, so that the PARTID-to-RIS
+     * mapping is unambiguous.
+     */
+    create_mpam_msc_cache(vms, 3, &base, &next_spi,
+                          mem_msc_count == 1 ? bw_source : NULL);
+    create_mpam_msc_cache(vms, 2, &base, &next_spi,
+                          mem_msc_count == 1 ? bw_source : NULL);
 }
 
 static void create_pcie(VirtMachineState *vms)

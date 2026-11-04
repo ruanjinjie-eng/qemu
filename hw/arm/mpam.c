@@ -268,6 +268,27 @@ typedef struct MPAMMSCState {
     uint8_t num_ris;
 } MPAMMSCState;
 
+/*
+ * ID narrowing may be in effect.  If it is there is an indirection
+ * table per RIS mapping from part_sel to the internal ID. To make things
+ * more complex, the Partition selection register can directly address
+ * internal IDs. That works for everything other than the ID map itself.
+ * This function pulls the right internal ID out of this complexity
+ * for use in accessing the per_nrw_id structures.
+ */
+static uint32_t mpam_get_nrw_id(MPAMMSCState *s)
+{
+    Mpamf *mpamf = &s->mpamf[s->ris];
+
+    if (!FIELD_EX32(mpamf->idr, MPAMF_IDR, HAS_PARTID_NRW)) {
+        return s->part_sel;
+    }
+    if (s->internal_part_sel) {
+        return s->part_sel;
+    }
+    return mpamf->cfg_intpartid[s->part_sel];
+}
+
 typedef struct MPAMMSCMemState {
     MPAMMSCState parent;
 } MPAMMSCMemState;
@@ -304,6 +325,7 @@ static uint64_t mpam_msc_read_reg(void *opaque, hwaddr offset,
 {
     MPAMMSCState *s = MPAM_MSC_DEVICE(opaque);
     Mpamf *mpamf = &s->mpamf[s->ris];
+    uint32_t nrw_part_sel = mpam_get_nrw_id(s);
 
     switch (offset) {
     case A_MPAMF_IDR:
@@ -318,6 +340,13 @@ static uint64_t mpam_msc_read_reg(void *opaque, hwaddr offset,
         return mpamf->iidr;
     case A_MPAMF_AIDR:
         return mpamf->aidr;
+    case A_MPAMF_CPOR_IDR:
+        if (!FIELD_EX32(mpamf->idr, MPAMF_IDR, HAS_CPOR_PART)) {
+            qemu_log_mask(LOG_UNIMP,
+                "MPAM: Unexpected read of CPOR_IDR with no CPOR support\n");
+            return 0;
+        }
+        return mpamf->cpor_idr;
     case A_MPAMF_PARTID_NRW_IDR: {
         return mpamf->partid_nrw_idr;
     }
@@ -342,6 +371,26 @@ static uint64_t mpam_msc_read_reg(void *opaque, hwaddr offset,
         return mpamf->mbwumon_idr;
     case A_MPAMCFG_PART_SEL:
         return mpamf->cfg_part_sel;
+    case A_MPAMCFG_CPBM0...
+        (A_MPAMCFG_CPBM0 + (MPAM_CPBM_WORDS - 1) * 4):
+    {
+        uint32_t cpbm_wd = FIELD_EX32(mpamf->cpor_idr, MPAMF_CPOR_IDR, CPBM_WD);
+        uint32_t array_offset = (offset - A_MPAMCFG_CPBM0) / sizeof(uint32_t);
+
+        if (!FIELD_EX32(mpamf->idr, MPAMF_IDR, HAS_CPOR_PART)) {
+            qemu_log_mask(LOG_UNIMP,
+                "MPAM: Unexpected read of CPBM with no CPOR support\n");
+            return 0;
+        }
+
+        if (array_offset * MPAM_PBM_WORD_BITS >= cpbm_wd) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "MPAM: CPBM%d out of range (CPBM_WD %u)\n",
+                          array_offset, cpbm_wd);
+            return 0;
+        }
+        return mpamf->per_nrw_id[nrw_part_sel].cfg_cpbm[array_offset];
+    }
     default:
         qemu_log_mask(LOG_UNIMP, "MPAM: Unexpected read of %lx\n", offset);
         return 0x0;
@@ -353,6 +402,7 @@ static void mpam_msc_write_reg(void *opaque, hwaddr offset, uint64_t value,
 {
     MPAMMSCState *s = MPAM_MSC_DEVICE(opaque);
     Mpamf *mpamf = &s->mpamf[s->ris];
+    uint32_t nrw_part_sel = mpam_get_nrw_id(s);
 
     switch (offset) {
     case A_MPAMCFG_PART_SEL: {
@@ -380,6 +430,30 @@ static void mpam_msc_write_reg(void *opaque, hwaddr offset, uint64_t value,
         s->internal_part_sel = FIELD_EX32(value, MPAMCFG_PART_SEL, INTERNAL);
         mpamf = &s->mpamf[s->ris];
         mpamf->cfg_part_sel = value & MPAMCFG_PART_SEL_WRITE_MASK;
+        return;
+    }
+    case A_MPAMCFG_CPBM0...
+        (A_MPAMCFG_CPBM0 + (MPAM_CPBM_WORDS - 1) * 4):
+    {
+        uint32_t cpbm_wd = FIELD_EX32(mpamf->cpor_idr, MPAMF_CPOR_IDR, CPBM_WD);
+        uint32_t array_offset = (offset - A_MPAMCFG_CPBM0) / sizeof(uint32_t);
+        uint32_t bit = array_offset * MPAM_PBM_WORD_BITS;
+        uint32_t mask;
+
+        if (!FIELD_EX32(mpamf->idr, MPAMF_IDR, HAS_CPOR_PART)) {
+            qemu_log_mask(LOG_UNIMP,
+                          "MPAM: Unexpected write to CPBM when !HAS_CPOR_PART\n");
+            return;
+        }
+
+        if (bit >= cpbm_wd) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "MPAM: CPBM%d out of range (CPBM_WD %u)\n",
+                          array_offset, cpbm_wd);
+            return;
+        }
+        mask = (uint32_t)MAKE_64BIT_MASK(0, cpbm_wd - bit);
+        mpamf->per_nrw_id[nrw_part_sel].cfg_cpbm[array_offset] = value & mask;
         return;
     }
     default:
@@ -543,6 +617,11 @@ static void mpam_msc_cache_realize(DeviceState *dev, Error **errp)
 
         /* Need to implement for RME */
         mpamf->idr = FIELD_DP64(mpamf->idr, MPAMF_IDR, SP4, 0);
+
+        mpamf->idr = FIELD_DP64(mpamf->idr, MPAMF_IDR, HAS_CPOR_PART, 1);
+
+        mpamf->cpor_idr = FIELD_DP32(mpamf->cpor_idr, MPAMF_CPOR_IDR, CPBM_WD,
+                                     MPAM_CACHE_PART);
     }
 }
 

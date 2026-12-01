@@ -18,6 +18,7 @@
 #include "hw/core/sysbus.h"
 #include "qom/object.h"
 #include "hw/arm/mpam.h"
+#include "migration/vmstate.h"
 
 REG64(MPAMF_IDR, 0)
     FIELD(MPAMF_IDR, PARTID_MAX, 0, 16)
@@ -348,6 +349,12 @@ typedef struct Mpamf {
 
     MpamMbwuMon *mbwu_mons;
     MpamCsuMon *csu_mons;
+
+    /* Array sizes for migration (derived from the MSC properties). */
+    uint32_t num_partid_vm;
+    uint32_t num_int_partid_vm;
+    uint32_t num_mbwu_mon_vm;
+    uint32_t num_csu_mon_vm;
 } Mpamf;
 
 typedef struct MPAMMSCState {
@@ -401,6 +408,8 @@ typedef struct MPAMMSCState {
      */
     uint16_t node;
 
+    /* Array size for migration (derived from num_ris). */
+    uint32_t num_ris_vm;
 } MPAMMSCState;
 
 /*
@@ -720,6 +729,109 @@ static bool mpam_has_mbwu_mon(Mpamf *mf)
     return FIELD_EX32(mf->idr, MPAMF_IDR, HAS_MSMON) &&
            FIELD_EX32(mf->msmon_idr, MPAMF_MSMON_IDR, MSMON_MBWU);
 }
+
+static const VMStateDescription vmstate_mpam_mbwu_mon = {
+    .name = "mpam/mbwu-mon",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(flt, MpamMbwuMon),
+        VMSTATE_UINT32(ctl, MpamMbwuMon),
+        VMSTATE_UINT64(base, MpamMbwuMon),
+        VMSTATE_INT64(t0, MpamMbwuMon),
+        VMSTATE_BOOL(oflow, MpamMbwuMon),
+        VMSTATE_BOOL(oflow_l, MpamMbwuMon),
+        VMSTATE_BOOL(frozen, MpamMbwuMon),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_mpam_csu_mon = {
+    .name = "mpam/csu-mon",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(flt, MpamCsuMon),
+        VMSTATE_UINT32(ctl, MpamCsuMon),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_mpamf_per_nrw_id = {
+    .name = "mpam/per-nrw-id",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(cfg_cpbm, MpamfPerNrwId, MPAM_CPBM_WORDS),
+        VMSTATE_UINT32_ARRAY(cfg_mbw_pbm, MpamfPerNrwId, MPAM_MBW_PBM_WORDS),
+        VMSTATE_UINT32(cfg_pri, MpamfPerNrwId),
+        VMSTATE_UINT32(cfg_cmax, MpamfPerNrwId),
+        VMSTATE_UINT32(cfg_cmin, MpamfPerNrwId),
+        VMSTATE_UINT32(cfg_cassoc, MpamfPerNrwId),
+        VMSTATE_UINT32(cfg_mbw_min, MpamfPerNrwId),
+        VMSTATE_UINT32(cfg_mbw_max, MpamfPerNrwId),
+        VMSTATE_UINT32(cfg_mbw_prop, MpamfPerNrwId),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_mpamf = {
+    .name = "mpam/mpamf",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(idr, Mpamf),
+        VMSTATE_UINT32(iidr, Mpamf),
+        VMSTATE_UINT32(aidr, Mpamf),
+        VMSTATE_UINT32(cpor_idr, Mpamf),
+        VMSTATE_UINT32(ccap_idr, Mpamf),
+        VMSTATE_UINT32(mbw_idr, Mpamf),
+        VMSTATE_UINT32(pri_idr, Mpamf),
+        VMSTATE_UINT32(partid_nrw_idr, Mpamf),
+        VMSTATE_UINT32(msmon_idr, Mpamf),
+        VMSTATE_UINT32(csumon_idr, Mpamf),
+        VMSTATE_UINT32(mbwumon_idr, Mpamf),
+        VMSTATE_UINT32(err_msi_mpam, Mpamf),
+        VMSTATE_UINT32(err_msi_addr_l, Mpamf),
+        VMSTATE_UINT32(err_msi_addr_h, Mpamf),
+        VMSTATE_UINT32(err_msi_data, Mpamf),
+        VMSTATE_UINT32(err_msi_attr, Mpamf),
+        VMSTATE_UINT32(cfg_part_sel, Mpamf),
+        VMSTATE_VARRAY_UINT32(cfg_intpartid, Mpamf, num_partid_vm, 0,
+                              vmstate_info_uint32, uint32_t),
+        VMSTATE_STRUCT_VARRAY_POINTER_UINT32(per_nrw_id, Mpamf,
+                                             num_int_partid_vm,
+                                             vmstate_mpamf_per_nrw_id,
+                                             MpamfPerNrwId),
+        VMSTATE_STRUCT_VARRAY_POINTER_UINT32(mbwu_mons, Mpamf,
+                                             num_mbwu_mon_vm,
+                                             vmstate_mpam_mbwu_mon,
+                                             MpamMbwuMon),
+        VMSTATE_STRUCT_VARRAY_POINTER_UINT32(csu_mons, Mpamf,
+                                             num_csu_mon_vm,
+                                             vmstate_mpam_csu_mon,
+                                             MpamCsuMon),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const VMStateDescription vmstate_mpam_msc = {
+    .name = "mpam/msc",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(ris, MPAMMSCState),
+        VMSTATE_UINT16(part_sel, MPAMMSCState),
+        VMSTATE_BOOL(internal_part_sel, MPAMMSCState),
+        VMSTATE_UINT32(mon_sel, MPAMMSCState),
+        VMSTATE_UINT32(ecr, MPAMMSCState),
+        VMSTATE_UINT64(esr, MPAMMSCState),
+        VMSTATE_STRUCT_VARRAY_POINTER_UINT32(mpamf, MPAMMSCState,
+                                             num_ris_vm,
+                                             vmstate_mpamf, Mpamf),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 DECLARE_INSTANCE_CHECKER(MPAMMSCMemState, MPAM_MSC_MEM_DEVICE,
                          TYPE_MPAM_MSC_MEM);
@@ -1732,12 +1844,17 @@ static void mpam_msc_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "num-csu-mon must be <= 65536");
         return;
     }
+    s->num_ris_vm = s->num_ris;
     s->mpamf = g_new0(Mpamf, s->num_ris);
     for (int i = 0; i < s->num_ris; i++) {
         s->mpamf[i].per_nrw_id = g_new0(MpamfPerNrwId, s->num_int_partid);
         s->mpamf[i].cfg_intpartid = g_new0(uint32_t, s->num_partid);
         s->mpamf[i].mbwu_mons = g_new0(MpamMbwuMon, s->num_mbwu_mon);
         s->mpamf[i].csu_mons = g_new0(MpamCsuMon, s->num_csu_mon);
+        s->mpamf[i].num_partid_vm = s->num_partid;
+        s->mpamf[i].num_int_partid_vm = s->num_int_partid;
+        s->mpamf[i].num_mbwu_mon_vm = s->num_mbwu_mon;
+        s->mpamf[i].num_csu_mon_vm = s->num_csu_mon;
     }
 
     mpam_msc_state_init(s);
@@ -1923,6 +2040,7 @@ static void mpam_msc_init(ObjectClass *klass, const void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     device_class_set_props(dc, mpam_msc_props);
+    dc->vmsd = &vmstate_mpam_msc;
     dc->realize = mpam_msc_realize;
     /* Board-internal sysbus devices; not creatable from the command line. */
     dc->user_creatable = false;

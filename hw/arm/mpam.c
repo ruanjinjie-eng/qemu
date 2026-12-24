@@ -140,6 +140,11 @@ REG32(MSMON_CFG_MBWU_CTL, 0x0828)
 /* MSMON_CFG_MBWU_CTL.TYPE: read-only monitor type code. */
 #define MSMON_MBWU_TYPE 0x42
 
+/* MSMON_CFG_MBWU_FLT.RWBW: read/write bandwidth filter. */
+#define MSMON_MBWU_RWBW_BOTH  0
+#define MSMON_MBWU_RWBW_WRITE 1
+#define MSMON_MBWU_RWBW_READ  2
+
 #define MSMON_CFG_MBWU_CTL_WRITE_MASK ( \
     R_MSMON_CFG_MBWU_CTL_MATCH_PARTID_MASK | \
     R_MSMON_CFG_MBWU_CTL_MATCH_PMG_MASK | \
@@ -672,6 +677,7 @@ static uint64_t mpam_mbwu_value(MPAMMSCState *s, Mpamf *mf, MpamMbwuMon *m)
 
     if (FIELD_EX32(m->ctl, MSMON_CFG_MBWU_CTL, EN) && delta > 0) {
         uint64_t rate_mbs;
+        uint32_t rwbw;
 
         if (m->frozen) {
             /* OFLOW_FRZ froze the count; a write unfreezes it. */
@@ -716,6 +722,14 @@ static uint64_t mpam_mbwu_value(MPAMMSCState *s, Mpamf *mf, MpamMbwuMon *m)
             mpam_mbw_fraction(cmf, cfg, &frac_num, &frac_den);
             rate_mbs = muldiv64(rate_mbs, frac_num, frac_den);
         }
+
+        /*
+         * Model read and write traffic as equal halves of the nominal
+         * bandwidth, so filtering to either direction halves the rate.
+         */
+        rwbw = FIELD_EX32(m->flt, MSMON_CFG_MBWU_FLT, RWBW);
+        if (rwbw == MSMON_MBWU_RWBW_READ || rwbw == MSMON_MBWU_RWBW_WRITE)
+            rate_mbs /= 2;
 
         /* rate_mbs is MB/s and delta is ns: ns * MB/s / 1000 = bytes. */
         v += muldiv64(delta, rate_mbs, 1000);
@@ -1695,6 +1709,7 @@ static void mpam_msc_write_reg(void *opaque, hwaddr offset, uint64_t value,
         uint32_t pmg = FIELD_EX32(value, MSMON_CFG_MBWU_FLT, PMG);
         uint32_t pmg_max = FIELD_EX32(mpamf->idr, MPAMF_IDR, PMG_MAX);
         uint32_t ris = FIELD_EX32(s->mon_sel, MSMON_CFG_MON_SEL, RIS);
+        uint32_t mask;
 
         if (!mpam_has_mbwu_mon(mpamf)) {
             qemu_log_mask(LOG_UNIMP,
@@ -1717,11 +1732,14 @@ static void mpam_msc_write_reg(void *opaque, hwaddr offset, uint64_t value,
             return;
         }
         /*
-         * Only PARTID and a PMG up to PMG_MAX are writable;
-         * HAS_RWBW is not advertised.
+         * Only PARTID and a PMG up to PMG_MAX are writable, plus RWBW
+         * when the MSC advertises HAS_RWBW.
          */
-        mpam_sel_mbwu_mon(s)->flt = value & (R_MSMON_CFG_MBWU_FLT_PARTID_MASK |
-                                             R_MSMON_CFG_MBWU_FLT_PMG_MASK);
+        mask = R_MSMON_CFG_MBWU_FLT_PARTID_MASK |
+               R_MSMON_CFG_MBWU_FLT_PMG_MASK;
+        if (FIELD_EX32(mpamf->mbwumon_idr, MPAMF_MBWUMON_IDR, HAS_RWBW))
+            mask |= R_MSMON_CFG_MBWU_FLT_RWBW_MASK;
+        mpam_sel_mbwu_mon(s)->flt = value & mask;
         return;
     }
     case A_MSMON_CFG_MBWU_CTL:
@@ -2103,6 +2121,8 @@ static void mpamf_init_common(MPAMMSCState *s, bool has_extd_esr)
                                         s->num_mbwu_mon);
         mpamf->mbwumon_idr = FIELD_DP32(mpamf->mbwumon_idr,
                                         MPAMF_MBWUMON_IDR, HAS_LONG, 1);
+        mpamf->mbwumon_idr = FIELD_DP32(mpamf->mbwumon_idr,
+                                        MPAMF_MBWUMON_IDR, HAS_RWBW, 1);
 
         mpamf->iidr = FIELD_DP32(mpamf->iidr, MPAMF_IIDR, IMPLEMENTER,
                                  MPAM_IIDR_IMPLEMENTER);
